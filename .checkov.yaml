@@ -1,0 +1,24 @@
+# Checkov configuration. Anything skipped here is a documented, accepted risk
+# for this dev sandbox, with the reason and the planned fix.
+directory:
+  - envs
+  - modules
+framework:
+  - terraform
+compact: true
+quiet: true
+skip-check:
+  - CKV_AWS_2     # ALB listener is HTTP: no domain/certificate in the sandbox. Fix: ACM + HTTPS.
+  - CKV_AWS_103   # TLS 1.2 policy: applies to HTTPS listeners. Same fix as above.
+  - CKV_AWS_150   # ALB deletion protection: off so the dev environment can be destroyed.
+  - CKV_AWS_91    # ALB access logs: planned (needs an S3 bucket policy).
+  - CKV2_AWS_28   # WAF on the ALB: added in Phase 5. Remove this skip then.
+  - CKV_AWS_158   # CloudWatch log group KMS encryption: default AWS-managed encryption in dev.
+  - CKV_AWS_338   # 1-year log retention: shorter in dev to limit cost.
+  - CKV_AWS_136   # ECR KMS key: AES256 server-side encryption is enough for dev.
+  - CKV_AWS_260   # SG allows port 80 from the internet: the public ALB is meant to.
+  - CKV_AWS_382   # Task egress to 0.0.0.0/0: tasks must pull images and ship logs via NAT.
+  - CKV_AWS_336   # Read-only root filesystem: TODO, needs a tmpfs volume for the SQLite file.
+  - CKV_AWS_130   # Public subnets auto-assign public IPs: nothing is launched in them.
+  - CKV_AWS_290   # Write access without constraints: ECS RegisterTaskDefinition has no resource-level support.
+  - CKV_AWS_355   # Wildcard resource: ecr:GetAuthorizationToken and ECS task definitions require "*".

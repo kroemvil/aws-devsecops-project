@@ -1,0 +1,187 @@
+name: devsecops-pipeline
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: eu-north-1
+  ECR_REPOSITORY: cloudops-dev-app
+  ECS_CLUSTER: cloudops-dev-cluster
+  ECS_SERVICE: cloudops-dev-service
+  TASK_FAMILY: cloudops-dev
+  CONTAINER_NAME: app
+  ALB_NAME: cloudops-dev-alb
+  # Mirror of the Trivy vulnerability DB, avoids GitHub registry rate limits
+  TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db
+
+jobs:
+  secrets-scan:
+    name: 1. Secrets scan (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # scan the full git history, not just the latest commit
+      - name: Install Gitleaks
+        run: |
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz | tar -xz gitleaks
+      - name: Scan for leaked secrets
+        run: ./gitleaks detect --source . --redact --verbose
+
+  sast:
+    name: 2. Code scan (Semgrep SAST)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan the application code
+        run: |
+          docker run --rm -v "$PWD:/src" semgrep/semgrep \
+            semgrep scan --config p/python --config p/flask \
+            --severity ERROR --severity WARNING --error --metrics=off /src/app
+
+  sca:
+    name: 3. Dependency scan (Trivy SCA)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan Python dependencies for known vulnerabilities
+        run: |
+          docker run --rm -e TRIVY_DB_REPOSITORY -v "$PWD:/work" \
+            public.ecr.aws/aquasecurity/trivy:latest \
+            fs --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 /work/app
+
+  iac-scan:
+    name: 4. Terraform scan (Checkov)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan Terraform for misconfigurations
+        run: |
+          pip install --quiet checkov
+          checkov --config-file .checkov.yaml
+
+  build-scan:
+    name: 5. Build image and scan it (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: |
+          docker build -t cloudops-app:ci ./app
+          docker save -o image.tar cloudops-app:ci
+      - name: Generate the SBOM
+        run: |
+          docker run --rm -e TRIVY_DB_REPOSITORY -v "$PWD:/work" \
+            public.ecr.aws/aquasecurity/trivy:latest \
+            image --input /work/image.tar --format cyclonedx --output /work/sbom.cdx.json
+      - name: Scan the image for vulnerabilities
+        run: |
+          docker run --rm -e TRIVY_DB_REPOSITORY -v "$PWD:/work" \
+            public.ecr.aws/aquasecurity/trivy:latest \
+            image --input /work/image.tar --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+      - name: Keep the SBOM
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom.cdx.json
+          if-no-files-found: ignore
+      # The exact image that passed the scan is the one that gets deployed
+      - name: Keep the scanned image
+        uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: image.tar
+          retention-days: 1
+
+  deploy:
+    name: 6. Deploy to AWS (needs approval) and DAST scan
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [secrets-scan, sast, sca, iac-scan, build-scan]
+    runs-on: ubuntu-latest
+    environment: production # the approval gate is configured on this environment
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      id-token: write # required to request the OIDC token
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+
+      - name: Load the scanned image
+        run: docker load -i image.tar
+
+      - name: Get AWS credentials (OIDC, no stored keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to ECR
+        id: login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Push the image (tag = commit)
+        id: push
+        run: |
+          IMAGE_TAG="${GITHUB_SHA::8}"
+          IMAGE_URI="${{ steps.login.outputs.registry }}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+          docker tag cloudops-app:ci "$IMAGE_URI"
+          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+               --image-ids imageTag="$IMAGE_TAG" >/dev/null 2>&1; then
+            echo "Tag $IMAGE_TAG already exists in ECR, skipping push"
+          else
+            docker push "$IMAGE_URI"
+          fi
+          echo "image=$IMAGE_URI" >> "$GITHUB_OUTPUT"
+
+      - name: Get the current task definition
+        run: |
+          aws ecs describe-task-definition --task-definition "$TASK_FAMILY" \
+            --query taskDefinition > task-definition.json
+
+      - name: Put the new image into the task definition
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          image: ${{ steps.push.outputs.image }}
+
+      - name: Deploy to ECS and wait until it is stable
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          service: ${{ env.ECS_SERVICE }}
+          wait-for-service-stability: true
+
+      - name: Find the load balancer URL
+        id: alb
+        run: |
+          DNS=$(aws elbv2 describe-load-balancers --names "$ALB_NAME" \
+            --query 'LoadBalancers[0].DNSName' --output text)
+          echo "url=http://$DNS" >> "$GITHUB_OUTPUT"
+
+      - name: DAST baseline scan against the running app (OWASP ZAP)
+        run: |
+          mkdir -p zap && chmod 777 zap
+          docker run --rm -v "$PWD/zap:/zap/wrk:rw" ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py -t "${{ steps.alb.outputs.url }}" -r zap-report.html -I
+
+      - name: Keep the ZAP report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zap-report
+          path: zap/zap-report.html
+          if-no-files-found: ignore
