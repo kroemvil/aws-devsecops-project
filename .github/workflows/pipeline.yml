@@ -87,14 +87,14 @@ jobs:
             image --input /work/image.tar --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
       - name: Keep the SBOM
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sbom
           path: sbom.cdx.json
           if-no-files-found: ignore
       # The exact image that passed the scan is the one that gets deployed
       - name: Keep the scanned image
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: image
           path: image.tar
@@ -180,7 +180,7 @@ jobs:
 
       - name: Keep the ZAP report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zap-report
           path: zap/zap-report.html
